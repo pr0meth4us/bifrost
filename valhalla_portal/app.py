@@ -14,11 +14,14 @@ except ImportError:
 
 app = Flask(__name__)
 # Load secret key from Bifrost vault or fallback
-app.secret_key = bifrost_client.get_config("SECRET_KEY", "valhalla_portal_fallback_secret_key_123")
+app.secret_key = bifrost_client.get_config("SECRET_KEY")
 
 BIFROST_URL = bifrost_client.get_config("BIFROST_URL", "http://localhost:5001")
 CLIENT_ID = bifrost_client.get_config("BIFROST_CLIENT_ID", "valhalla_portal")
-JWT_SECRET_KEY = bifrost_client.get_config("JWT_SECRET_KEY", "f5a6e2c570d9fd7864d0d6631c363da230232adb87fa1f057f560894038cbed7")
+JWT_SECRET_KEY = bifrost_client.get_config("JWT_SECRET_KEY")
+# No fallbacks: an empty or published key lets anyone forge sessions and tokens.
+if not app.secret_key or not JWT_SECRET_KEY:
+    sys.exit("valhalla_portal: SECRET_KEY and JWT_SECRET_KEY must come from the vault or env")
 
 @app.route('/')
 def index():
