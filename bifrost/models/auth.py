@@ -1,9 +1,9 @@
-import random
 import secrets
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from bson import ObjectId
 from werkzeug.security import generate_password_hash
+from ..utils.rate_limit import RateLimited, check, hit
 import logging
 
 log = logging.getLogger(__name__)
@@ -44,6 +44,9 @@ class AuthMixin:
         user confusion (entering an old valid code vs a new valid code).
         """
         identifier = str(identifier).lower()
+        # Caps email bombing / SMS cost per recipient, on every send path.
+        if hit(f"otp-send:{channel}:{identifier}", 5, 900):
+            raise RateLimited(identifier)
 
         # 1. Invalidate previous codes for this specific flow to ensure only the LATEST works
         self.db.verification_codes.delete_many({
@@ -51,7 +54,7 @@ class AuthMixin:
             "channel": channel
         })
 
-        code = str(random.randint(100000, 999999))
+        code = f"{secrets.randbelow(900000) + 100000}"  # unpredictable, unlike random
         doc = {
             "code": code,
             "identifier": identifier,
@@ -106,6 +109,12 @@ class AuthMixin:
         if not identifier and not verification_id and not safe_code:
             return False
 
+        # 10 wrong codes per target, then 429. Code-only lookups (deep-link tokens,
+        # unguessable) share one bucket with a higher ceiling.
+        rl_key = f"otp-fail:{verification_id or (identifier and str(identifier).lower()) or 'code-only'}"
+        rl_limit = 10 if (verification_id or identifier) else 200
+        check(rl_key, rl_limit)
+
         # Atomic find and delete
         record = self.db.verification_codes.find_one_and_delete(query)
 
@@ -113,16 +122,21 @@ class AuthMixin:
             log.info(f"✅ OTP Verified and Consumed for {record.get('identifier')}")
             return record
 
-        log.warning(f"❌ OTP Verification failed: No matching record found for code ending in ...{safe_code[-2:] if safe_code else 'None'}")
+        hit(rl_key, rl_limit, 600)
+        log.warning("❌ OTP Verification failed: no matching record")
         return False
 
     def verify_and_consume_code(self, code):
         safe_code = "".join(str(code).split()) if code else None
-        log.info(f"🔍 Attempting to verify Telegram code: '{safe_code}'")
+        # A 6-digit code is matched against every user's pending code, so the
+        # failure cap is global: 200 wrong guesses per 10 min across everyone.
+        # ponytail: an attacker can pause Telegram-code login this way; longer codes fix both.
+        check("tg-code-fail", 200)
         query = {"code": safe_code, "channel": "telegram"}
         record = self.db.verification_codes.find_one_and_delete(query)
         if record:
             return record['identifier']
+        hit("tg-code-fail", 200, 600)
         return None
 
     # ---------------------------------------------------------

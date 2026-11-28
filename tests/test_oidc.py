@@ -407,3 +407,112 @@ def test_accounts_are_isolated_between_directories(ctx):
     assert db.find_account_by_email("user@acme.test", "acme") is not None
     assert db.find_account_by_email("user@acme.test", "somebody-else") is None
     assert db.find_account_by_email("user@acme.test", ANY_TENANT) is not None
+
+
+# --- Apple SSO: a form-posted id_token is attacker-controlled -----------------
+
+def _rsa():
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
+def _apple_token(key, email, aud="com.example.app", iss="https://appleid.apple.com"):
+    return pyjwt.encode({"sub": "apple-sub-1", "email": email, "aud": aud, "iss": iss},
+                        key, algorithm="RS256")
+
+
+def _post_apple(c, client_id, id_token):
+    return c.post("/auth/ui/sso/apple/callback",
+                  data={"id_token": id_token, "state": client_id})
+
+
+def test_apple_callback_refused_when_apple_not_configured(ctx):
+    app, _db, creds_a, *_ = ctx
+    forged = pyjwt.encode({"sub": "x", "email": "user@acme.test"}, "attacker", algorithm="HS256")
+    with app.test_client() as c:
+        r = _post_apple(c, creds_a['client_id'], forged)
+        assert r.status_code == 200 and b"not available" in r.data
+        assert 'Location' not in r.headers
+
+
+def test_apple_forged_token_cannot_log_in_as_victim(ctx, monkeypatch):
+    from types import SimpleNamespace
+    from bifrost.auth import ui as auth_ui
+    app, _db, creds_a, *_ = ctx
+    app.config['APPLE_CLIENT_ID'] = "com.example.app"
+    apple = _rsa()
+    monkeypatch.setattr(auth_ui._APPLE_JWKS, "get_signing_key_from_jwt",
+                        lambda _t: SimpleNamespace(key=apple.public_key()))
+    with app.test_client() as c:
+        for bad in (_apple_token(_rsa(), "user@acme.test"),                 # attacker's key
+                    _apple_token(apple, "user@acme.test", aud="evil.app"),  # wrong audience
+                    _apple_token(apple, "user@acme.test", iss="https://evil.test"),
+                    pyjwt.encode({"sub": "x", "email": "user@acme.test"}, "k", algorithm="HS256")):
+            r = _post_apple(c, creds_a['client_id'], bad)
+            assert r.status_code == 200 and b"SSO Handshake failed" in r.data, r.data[:200]
+
+        # A genuinely Apple-signed token still works.
+        r = _post_apple(c, creds_a['client_id'], _apple_token(apple, "user@acme.test"))
+        assert r.status_code == 302, r.data[:300]
+
+
+# --- Brute-force limits ---------------------------------------------------------
+
+class _FakeRedis:
+    def __init__(self): self.d = {}
+    def incr(self, k): self.d[k] = self.d.get(k, 0) + 1; return self.d[k]
+    def expire(self, k, s): pass
+    def get(self, k): return self.d.get(k)
+
+
+@pytest.fixture
+def limited(ctx, monkeypatch):
+    import bifrost
+    from bifrost.utils import rate_limit
+    monkeypatch.setattr(bifrost, "redis_client", _FakeRedis())
+    rate_limit.register(ctx[0])
+    ctx[0].jinja_env.globals.setdefault('csrf_token', lambda: "")  # login page re-render
+    return ctx
+
+
+def test_password_guessing_is_cut_off_even_for_the_right_password(limited):
+    app, _db, creds_a, *_ = limited
+    with app.test_client() as c:
+        url = f"/auth/ui/login?client_id={creds_a['client_id']}"
+        for _ in range(10):
+            assert c.post(url, data={"email": "user@acme.test", "password": "nope"}).status_code == 200
+        r = c.post(url, data={"email": "user@acme.test", "password": "hunter2"})
+        assert r.status_code == 429
+
+
+def test_otp_guessing_is_capped_per_verification(limited):
+    from bifrost.utils.rate_limit import RateLimited
+    _app, db, *_ = limited
+    code, vid = db.create_otp("user@acme.test")
+    assert len(code) == 6 and code.isdigit()
+    wrong = "000000" if code != "000000" else "111111"
+    for _ in range(10):
+        assert db.verify_otp(verification_id=vid, code=wrong) is False
+    with pytest.raises(RateLimited):
+        db.verify_otp(verification_id=vid, code=code)
+
+
+def test_telegram_code_spraying_hits_a_global_cap(limited):
+    from bifrost.utils.rate_limit import RateLimited
+    _app, db, *_ = limited
+    real = db.create_login_code("tg-42")
+    for guess in range(200):
+        g = f"{guess:06d}"
+        if g != real:
+            db.verify_and_consume_code(g)
+    with pytest.raises(RateLimited):
+        db.verify_and_consume_code(real)
+
+
+def test_otp_sends_capped_per_recipient(limited):
+    from bifrost.utils.rate_limit import RateLimited
+    _app, db, *_ = limited
+    for _ in range(5):
+        db.create_otp("victim@acme.test")
+    with pytest.raises(RateLimited):
+        db.create_otp("victim@acme.test")

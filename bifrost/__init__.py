@@ -155,6 +155,9 @@ def create_app(config_class):
     except Exception as e:
         logging.error(f"Failed to connect to Redis: {e}")
 
+    from .utils import rate_limit
+    rate_limit.register(app)
+
     # --- BLUEPRINTS ---
     from .auth.ui import auth_ui_bp
     from .auth.api import auth_api_bp

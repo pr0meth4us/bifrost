@@ -10,6 +10,7 @@ from ..models import BifrostDB
 from ..services.email_service import send_otp_email
 from ..services.sms_service import send_otp_sms
 from ..utils.token import create_client_jwt
+from ..utils.rate_limit import check, hit
 from . import sso
 from .oidc import resume_pending
 import logging
@@ -72,9 +73,12 @@ def login():
         if not user:
             user = db.find_account_by_username(identifier, directory)
 
+        pw_key = f"pw-fail:{str(identifier).lower()}"
+        check(pw_key, 10)
         if user and user.get('password_hash') and check_password_hash(user['password_hash'], password):
             return complete_login(db, app_config, user, ["pwd"])
         else:
+            hit(pw_key, 10, 900)
             flash("Invalid email or password", "danger")
 
     sso_enabled = app_config.get("enabled_services", {}).get("sso", True)
@@ -363,8 +367,24 @@ def sso_login(provider):
     return render_template('auth/error.html', error=f"Unsupported SSO provider: {provider}")
 
 
+_APPLE_JWKS = jwt.PyJWKClient("https://appleid.apple.com/auth/keys", cache_keys=True)
+
+
+def _verify_apple_id_token(id_token):
+    """Apple's id_token arrives via the browser (form_post), so it is attacker-controlled
+    until its signature, issuer and audience check out against Apple's published keys."""
+    key = _APPLE_JWKS.get_signing_key_from_jwt(id_token).key
+    return jwt.decode(id_token, key, algorithms=["RS256"],
+                      audience=current_app.config['APPLE_CLIENT_ID'],
+                      issuer="https://appleid.apple.com")
+
+
 @auth_ui_bp.route('/sso/<provider>/callback', methods=['GET', 'POST'])
 def sso_callback(provider):
+    # An unconfigured provider must not be reachable: the Apple branch reads a
+    # form-posted id_token, so without this anyone could post one.
+    if not current_app.config.get(f"{provider.upper()}_CLIENT_ID"):
+        return render_template('auth/error.html', error="This sign-in method is not available.")
     code = request.form.get('code') or request.args.get('code')
     id_token = request.form.get('id_token')
     
@@ -458,7 +478,7 @@ def sso_callback(provider):
 
         elif provider == "apple":
             if id_token:
-                decoded = jwt.decode(id_token, options={"verify_signature": False})
+                decoded = _verify_apple_id_token(id_token)
                 email = decoded.get("email")
                 provider_id = str(decoded.get("sub"))
                 
@@ -485,7 +505,7 @@ def sso_callback(provider):
                 res.raise_for_status()
                 tokens = res.json()
                 id_token = tokens.get("id_token")
-                decoded = jwt.decode(id_token, options={"verify_signature": False})
+                decoded = _verify_apple_id_token(id_token)
                 email = decoded.get("email")
                 provider_id = str(decoded.get("sub"))
                 display_name = email.split('@')[0] if email else "Apple User"

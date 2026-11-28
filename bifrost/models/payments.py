@@ -1,4 +1,5 @@
 # bifrost/models/payments.py
+import re
 import secrets
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -258,16 +259,21 @@ class PaymentMixin:
         if not user:
             return False, "User account not found."
 
-        # 2. Fuzzy Match Payment
+        # 2. Match by the end of the bank's transaction ID. The input is escaped (a bare
+        #    "." would otherwise match anyone's payment), must be long enough to be
+        #    specific, must match exactly one payment, and misses are rate-limited so
+        #    suffixes can't be enumerated.
+        from ..utils.rate_limit import check, hit
         safe_input = str(trx_input).strip()
-        regex_pattern = f"{safe_input}$"
-
-        payment = self.db.payment_logs.find_one({
-            "status": "unclaimed",
-            "trx_id": {"$regex": regex_pattern}
-        })
-
+        fail_key = f"claim-fail:{user['_id']}"
+        check(fail_key, 10)
+        if len(safe_input) < 6:
+            return False, "Enter at least the last 6 characters of the transaction ID."
+        matches = list(self.db.payment_logs.find(
+            {"status": "unclaimed", "trx_id": {"$regex": f"{re.escape(safe_input)}$"}}, limit=2))
+        payment = matches[0] if len(matches) == 1 else None
         if not payment:
+            hit(fail_key, 10, 3600)
             return False, "Transaction ID not found or already claimed."
 
         # 3. Atomic Claim

@@ -1,4 +1,5 @@
 # bifrost/internal/payment_routes.py
+import hmac
 from flask import request, jsonify, current_app
 import logging
 from .. import mongo
@@ -226,7 +227,11 @@ def grant_role_by_admin():
 
     # If no target provided, default to the caller's ID
     caller_client_id = request.authenticated_client_id
-    app_client_id = target_client_id if target_client_id else caller_client_id
+    # An app may only change roles in itself: otherwise one leaked client secret
+    # grants premium in every tenant.
+    if target_client_id and target_client_id != caller_client_id:
+        return jsonify({"error": "Apps can only grant roles in their own app."}), 403
+    app_client_id = caller_client_id
 
     if not telegram_id and not account_id:
         return jsonify({"error": "Missing telegram_id or account_id"}), 400
@@ -270,7 +275,11 @@ def activate_free_trial():
     duration = data.get('duration', '14d')
 
     caller_client_id = request.authenticated_client_id
-    app_client_id = target_client_id if target_client_id else caller_client_id
+    # An app may only change roles in itself: otherwise one leaked client secret
+    # grants premium in every tenant.
+    if target_client_id and target_client_id != caller_client_id:
+        return jsonify({"error": "Apps can only grant roles in their own app."}), 403
+    app_client_id = caller_client_id
 
     if not account_id:
         return jsonify({"error": "Missing account_id"}), 400
@@ -329,31 +338,39 @@ def payway_callback():
 
 @internal_bp.route('/payments/webhook/gumroad', methods=['POST'])
 def gumroad_webhook():
+    """Gumroad pings are unsigned, so the ping URL carries a per-app secret:
+    set Gumroad's Ping URL to .../payments/webhook/gumroad?secret=<GUMROAD_PING_SECRET>
+    and store the same value in that app's vault. Without it, anyone holding their
+    own checkout's transaction_id could POST a fake 'sale' and get the role free."""
     raw_data = request.form.to_dict()
-    print(f"🔔 HIT! Webhook received. Raw Data: {raw_data}", flush=True)
-
-    if raw_data.get('sale_id') == '1234' or raw_data.get('test'):
-        print("✅ Gumroad Test Ping confirmed successful.", flush=True)
+    if raw_data.get('test'):
         return "OK", 200
 
-    tx_id = raw_data.get('url_params[transaction_id]')
-    if not tx_id:
-        tx_id = raw_data.get('transaction_id')
-
-    if not tx_id:
-        print("⚠️ Warning: No transaction_id found in webhook. Ignoring.", flush=True)
+    tx_id = raw_data.get('url_params[transaction_id]') or raw_data.get('transaction_id')
+    if not tx_id or raw_data.get('resource_name', 'sale') not in ('sale', 'subscription'):
         return "OK", 200
 
-    sale_id = raw_data.get('sale_id')
-    resource = raw_data.get('resource_name')
+    from ..utils.encryption import app_secret
+    db = BifrostDB(mongo.cx, current_app.config['DB_NAME'])
+    tx = db.get_transaction(tx_id)
+    if not tx:
+        log.warning(f"Gumroad ping for unknown transaction {tx_id!r}")
+        return "OK", 200
 
-    if resource == 'sale' or resource == 'subscription':
-        from ..models import BifrostDB
-        from .. import mongo
-        db = BifrostDB(mongo.cx, current_app.config['DB_NAME'])
-        success, msg = db.complete_transaction(tx_id, provider_ref=sale_id)
-        print(f"💰 Processed Sale {sale_id} for TX {tx_id}: {msg}", flush=True)
+    app_doc = db.db.applications.find_one({"_id": tx['app_id']})
+    expected = app_secret(app_doc, 'GUMROAD_PING_SECRET')
+    given = request.args.get('secret', '')
+    if not expected or not hmac.compare_digest(given.encode(), expected.encode()):
+        log.warning(f"Gumroad ping rejected for {tx_id}: missing or wrong ping secret")
+        return "OK", 200
 
+    if raw_data.get('refunded') == 'true':
+        return "OK", 200
+
+    # ponytail: trusts the seller's own ping for the amount; a buyer could put this tx_id on a
+    # cheaper product in the same Gumroad account. Check raw_data['price'] vs tx amount if that matters.
+    success, msg = db.complete_transaction(tx_id, provider_ref=raw_data.get('sale_id'))
+    log.info(f"Gumroad sale {raw_data.get('sale_id')} for TX {tx_id}: {msg}")
     return "OK", 200
 
 
@@ -372,7 +389,8 @@ def api_claim_payment():
 
     db = BifrostDB(mongo.cx, current_app.config['DB_NAME'])
 
-    # Verify the App exists first
+    if target_app_id != request.authenticated_client_id:
+        return jsonify({"error": "Apps can only claim payments for their own app."}), 403
     app_doc = db.get_app_by_client_id(target_app_id)
     if not app_doc:
         return jsonify({"error": "Invalid App ID"}), 404

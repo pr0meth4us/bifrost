@@ -63,7 +63,8 @@ def _login_rate_limited():
     from .. import redis_client
     if not redis_client:
         return False
-    key = f"bo:login:{request.headers.get('X-Forwarded-For', request.remote_addr)}"
+    from ..utils.rate_limit import client_ip
+    key = f"bo:login:{client_ip()}"  # raw X-Forwarded-For is client-written: rotating it reset the count
     try:
         attempts = redis_client.incr(key)
         if attempts == 1:

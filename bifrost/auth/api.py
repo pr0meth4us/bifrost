@@ -373,8 +373,12 @@ def login():
     if not user:
         user = db.find_account_by_username(identifier, directory)
 
-    # Validate Password
+    # Validate Password. 10 failures per identifier per 15 min, then 429.
+    from ..utils.rate_limit import check, hit
+    pw_key = f"pw-fail:{str(identifier).lower()}"
+    check(pw_key, 10)
     if not user or not user.get('password_hash') or not check_password_hash(user['password_hash'], password):
+        hit(pw_key, 10, 900)
         return jsonify({"error": "Invalid credentials"}), 401
 
     if not user.get('is_active', True):
